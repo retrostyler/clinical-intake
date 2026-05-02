@@ -1,0 +1,5 @@
+voice/
+__pycache__/
+*.pyc
+.env
+data/logs.json
