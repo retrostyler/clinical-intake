@@ -1,151 +1,101 @@
-import os
-import json
-import uuid
-from datetime import datetime
-from fastapi import FastAPI, HTTPException
+"""Local-only synthetic intake demo. No external AI APIs or patient log storage."""
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import secrets
+from threading import RLock
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-from google import genai
-from google.genai import types
-from dotenv import load_dotenv
-load_dotenv()
-app = FastAPI()
+from pydantic import BaseModel, ConfigDict, Field
+from intake import Interview, NOTICE
 
-# ------------------- Gemini config -------------------
-API_KEY = os.environ.get("GOOGLE_API_KEY", "YOUR_KEY_HERE")
-client = genai.Client(api_key=API_KEY)
+SESSION_TTL=timedelta(minutes=30)
+MAX_SESSIONS=100
+sessions={}
+lock=RLock()
+cookie_name="intake_session"
 
-AGENT_PROMPT_TEMPLATE = """You are a clinical intake nurse AI conducting a pre‑visit interview.
-Your goal is to collect enough information to write a **comprehensive, clinically useful brief** with:
-- Chief Complaint (CC): a one-line summary that includes the main symptom(s), laterality, severity, and duration.
-- History of Present Illness (HPI): a detailed narrative covering onset, character, location, radiation, severity,
-  aggravating/relieving factors, associated symptoms, and relevant negative findings.
-- Review of Systems (ROS): both positive findings and **important negative findings** from ALL major systems
-  (constitutional, HEENT, respiratory, cardiovascular, gastrointestinal, genitourinary, neurological, musculoskeletal, dermatological).
+@asynccontextmanager
+async def lifespan(app):
+    yield
+    with lock: sessions.clear()
 
-**Conversation style:**
-- Ask **one short, natural question** at a time.
-- If the patient gives a vague or yes/no answer, **re‑phrase the question to elicit a specific detail**
-  (e.g., “Was it today, yesterday, or a few days ago?”).
-- Never ask the identical question twice.
-- **Pain assessment**: Do NOT ask for a numeric scale unless absolutely necessary.
-  Instead, use the patient's own words: “mild”, “excruciating”, “like a knife”, and document that.
+app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 
-**Clinical red flags – stop the interview immediately and alert:**
-- Fever >108°F (42.2°C), pain “extreme/unbearable” radiating to ear/arm/jaw, or cauda equina symptoms 
-  → “⚠️ This could be serious. I'm alerting the clinical team right now.”
+@app.middleware("http")
+async def privacy_headers(request: Request, call_next):
+    host=request.headers.get("host","")
+    # Loopback only. Browser requests must remain on the same origin.
+    if host not in {"127.0.0.1:8000","localhost:8000","testserver"}:
+        return Response(status_code=403)
+    if request.method not in ("GET","HEAD"):
+        origin=request.headers.get("origin")
+        if origin not in {"http://"+host}:
+            return Response(status_code=403)
+    response=await call_next(request)
+    response.headers["Cache-Control"]="no-store"
+    response.headers["X-Content-Type-Options"]="nosniff"
+    response.headers["Referrer-Policy"]="no-referrer"
+    response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    return response
 
-**Data collection priorities:**
-1. Start with: “Hello, I'm the nurse helping with your intake today. What brings you in?”
-2. For each complaint, gather onset, duration, character, location, radiation, severity, aggravating/relieving factors.
-3. Then systematically review other systems for a full ROS.
-4. End with: “Thank you, I have everything I need to prepare your brief. The doctor will be with you shortly.”
-
-**Output format:** ONLY a JSON object:
-{
-  "question": "your next question (empty string if done)",
-  "stop": false,
-  "notes_cc": "updated chief complaint",
-  "notes_hpi": "updated HPI",
-  "notes_ros": "updated ROS"
-}
-Remember: only JSON. No other text."""
-
-# Session & log storage
-sessions = {}
-LOG_FILE = os.path.join(os.path.dirname(__file__), "data", "logs.json")
-
-def load_logs():
-    try:
-        with open(LOG_FILE) as f:
-            return json.load(f)
-    except:
-        return []
-
-def save_logs(logs):
-    os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
-    with open(LOG_FILE, "w") as f:
-        json.dump(logs, f, indent=2)
-
-# Pydantic models
 class StartRequest(BaseModel):
-    patient_name: str = ""
+    model_config=ConfigDict(extra="forbid")
+    synthetic_only: bool
 
 class ChatRequest(BaseModel):
-    session_id: str
-    text: str
+    model_config=ConfigDict(extra="forbid")
+    text: str=Field(min_length=1,max_length=1000)
 
-# --------------- Routes ----------------
+def prune():
+    cutoff=datetime.now(timezone.utc)-SESSION_TTL
+    for key in list(sessions):
+        if sessions[key].created<cutoff: del sessions[key]
+
+def current(request):
+    prune()
+    sid=request.cookies.get(cookie_name)
+    if not sid or sid not in sessions: raise HTTPException(404,"No active demo session")
+    return sessions[sid]
+
 @app.post("/start")
-async def start(req: StartRequest):
-    sid = str(uuid.uuid4())[:8]
-    # personalize prompt if name given
-    prompt = AGENT_PROMPT_TEMPLATE
-    if req.patient_name.strip():
-        prompt = f"The patient's name is {req.patient_name.strip()}. Use their name naturally in conversation.\n{prompt}"
-    chat = client.chats.create(
-        model="gemini-2.5-flash",
-        config=types.GenerateContentConfig(
-            system_instruction=prompt,
-            temperature=0.7,
-        ),
-    )
-    resp = chat.send_message("START")
-    data = _parse(resp)
-    sessions[sid] = {
-        "chat": chat,
-        "last_data": data,
-        "finished": False,
-        "patient_name": req.patient_name.strip(),
-        "log": [],
-        "started": datetime.now().isoformat()
-    }
-    return {"session_id": sid, "question": data["question"], "stop": data["stop"]}
+def start(req: StartRequest, request: Request, response: Response):
+    if not req.synthetic_only: raise HTTPException(400,"Use fictional information only")
+    with lock:
+        prune()
+        sessions.pop(request.cookies.get(cookie_name),None)
+        if len(sessions)>=MAX_SESSIONS: raise HTTPException(503,"Too many demo sessions")
+        sid=secrets.token_urlsafe(32)
+        session=Interview()
+        sessions[sid]=session
+        response.set_cookie(cookie_name,sid,httponly=True,samesite="strict",max_age=1800,path="/")
+        return {"question":session.question(),"status":session.status,"notice":NOTICE}
 
 @app.post("/respond")
-async def respond(req: ChatRequest):
-    sess = sessions.get(req.session_id)
-    if not sess:
-        raise HTTPException(404, "Session not found")
-    resp = sess["chat"].send_message(req.text)
-    data = _parse(resp)
-    sess["last_data"] = data
-    sess["finished"] = data.get("stop", False)
-    sess["log"].append({"role": "patient", "content": req.text})
-    sess["log"].append({"role": "agent", "content": data["question"]})
-    # if finished, save to logs
-    if sess["finished"]:
-        logs = load_logs()
-        logs.append({
-            "session_id": req.session_id,
-            "patient_name": sess.get("patient_name", "Unknown"),
-            "timestamp": datetime.now().isoformat(),
-            "cc": data.get("notes_cc", ""),
-            "hpi": data.get("notes_hpi", ""),
-            "ros": data.get("notes_ros", ""),
-            "full_log": sess["log"]
-        })
-        save_logs(logs)
-    return {"question": data["question"], "stop": data["stop"]}
+def respond(req: ChatRequest,request: Request):
+    with lock:
+        session=current(request)
+        try: q=session.submit(req.text)
+        except ValueError as exc: raise HTTPException(409,str(exc)) from exc
+        return {"question":q,"status":session.status}
+
+@app.post("/stop")
+def stop(request: Request):
+    with lock:
+        session=current(request)
+        return {"message":session.stop_for_help(),"status":session.status}
 
 @app.get("/brief")
-async def brief(session_id: str):
-    sess = sessions.get(session_id)
-    if not sess or not sess["finished"]:
-        raise HTTPException(400, "Not finished")
-    d = sess["last_data"]
-    brief = f"**CC:** {d.get('notes_cc','')}\n\n**HPI:** {d.get('notes_hpi','')}\n\n**ROS:** {d.get('notes_ros','')}"
-    return {"brief": brief}
+def brief(request: Request):
+    with lock:
+        session=current(request)
+        try: return session.brief()
+        except ValueError as exc: raise HTTPException(409,str(exc)) from exc
 
-@app.get("/logs")
-async def get_logs():
-    return load_logs()
+@app.post("/delete")
+def delete(request: Request,response: Response):
+    with lock: sessions.pop(request.cookies.get(cookie_name),None)
+    response.delete_cookie(cookie_name,path="/")
+    return {"deleted":True}
 
-def _parse(resp):
-    raw = resp.text.strip()
-    if raw.startswith("```"):
-        raw = raw.replace("```json", "").replace("```", "").strip()
-    return json.loads(raw)
-
-# Serve frontend
-app.mount("/", StaticFiles(directory="static", html=True), name="static")
+app.mount("/",StaticFiles(directory=str(Path(__file__).parent/"static"),html=True),name="static")
